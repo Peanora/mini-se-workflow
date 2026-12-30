@@ -33,7 +33,7 @@ def delivery_report(state: dict) -> str:
     for requirement in spec.get('requirements', []):
         key = requirement['id']
         files = [f['path'] for f in state.get('design', {}).get('files', []) if key in f.get('requirement_ids', [])]
-        cases = [c['id'] for c in spec.get('acceptance', []) if key in c.get('requirement_ids', [])]
+        cases = [c['id'] for c in (state.get('suite') or spec.get('acceptance', [])) if key in c.get('requirement_ids', [])]
         lines.append(f"- {key}：{requirement['description']}；文件：{', '.join(files) or '未设计'}；验收：{', '.join(cases) or '无'}")
     lines += ['', '## 前置阶段输出纠正', '']
     if state.get('planning'):
@@ -45,6 +45,9 @@ def delivery_report(state: dict) -> str:
                     lines.append(f"  - {attempt['status']}：{reason}")
     else:
         lines.append('旧记录或未执行前置阶段，没有纠正记录。')
+    lines += ['', '## 协作交接', '']
+    for msg in state.get('messages', []):
+        lines.append(f"- {msg['sender']} → {msg['receiver']} · {msg['summary']}")
     lines += ['', '## 每版验收与修改', '']
     diffs = revision_diffs(state)
     for revision, changes in zip(state.get('iterations', []), diffs):
@@ -52,11 +55,27 @@ def delivery_report(state: dict) -> str:
         lines += [f"### 第 {revision['revision']+1} 版", '', revision.get('summary', ''),
             f"结果：{validation['passed_count']}/{validation['total']}；{'通过' if validation['passed'] else '未通过'}",
             f"失败原因：{changes['reason'] or ', '.join(changes['failed_cases']) or '无'}", '']
+        if validation.get("suite_sha256"):
+            lines.extend([f"代码 SHA256 {validation['files_sha256']}", f"验收集 SHA256 {validation['suite_sha256']}", ""])
+        for review in state.get("reviews", []):
+            if review["revision"] == revision["revision"]:
+                lines.append(f"返工重点 {', '.join(review['case_ids']) or '代码输出'} · {review['note']}")
         for case in validation.get('cases', []):
             if not case['passed']:
                 for step in case['steps']:
                     if not step['passed']:
                         lines.append(f"- {case['id']}：{step.get('difference') or step.get('error')}")
+        code_review = validation.get('code_review')
+        if isinstance(code_review, dict):
+            lines.append(
+                f"并行代码审查（{code_review.get('engine', 'AST')}）："
+                f"{'通过' if code_review.get('passed') else '阻断'}，"
+                f"共 {code_review.get('total_issues', 0)} 项（高风险 {code_review.get('blocking_count', 0)} 项）"
+            )
+            for issue in code_review.get('issues', []):
+                lines.append(
+                    f"- [{issue['severity']}][{issue['rule']}] {issue['path']}:{issue['line']} {issue['title']} · {issue['suggestion']}"
+                )
         for change in changes['changes']:
             display_diff = '\n'.join(line.rstrip() for line in change['diff'].splitlines())
             lines += ['', f"文件：{change['file']}（{change['kind']}）", '```diff', display_diff, '```']

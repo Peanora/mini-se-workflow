@@ -60,19 +60,7 @@ def audit(output: Path | None = None) -> dict:
     return result
 
 
-def publish_reviewed(result: dict, store: RunStore) -> WorkflowState:
-    """New, explicitly human-reviewed run. Never overwrite the original model generation."""
-    root = ROOT/'examples/library-audit'
-    original = json.loads((root/'original-workflow.json').read_text(encoding='utf-8'))
-    original_files = load_files(root/'original')
-    if original_files != original['files'] or files_hash(original_files) != result['versions']['original']['files_sha256']:
-        raise ValueError('原始快照或源文件已变化，必须重新审查。')
-    reviewed = result['versions']['reviewed']
-    if result['suite_sha256'] != suite_hash():
-        raise ValueError('独立套件已变化，必须重新审查。')
-    files = load_files(root/'reviewed')
-    if files_hash(files) != reviewed['files_sha256'] or not reviewed['regression']['passed'] or not reviewed['independent']['passed']:
-        raise ValueError('修订版尚未通过验证，不能发布为通过。')
+def reviewed_contract(original: dict) -> tuple[dict, dict]:
     spec = copy.deepcopy(original['specification'])
     spec['project_name'] += '（人工审查修订版）'
     spec['summary'] += ' 本版由人工审查修订，补充必填字段及存储保护，不代表Agent自动返工。'
@@ -103,6 +91,23 @@ def publish_reviewed(result: dict, store: RunStore) -> WorkflowState:
         if f['path']=='storage.py': f['purpose']='严格加载、保留损坏文件、以同目录临时文件替换保存。'
         elif f['path']=='validators.py': f['purpose']='编号、整数、日期校验及日期溢出处理。'
     plan = design(plan,spec)
+    return spec, plan
+
+
+def publish_reviewed(result: dict, store: RunStore) -> WorkflowState:
+    """New, explicitly human-reviewed run. Never overwrite the original model generation."""
+    root = ROOT/'examples/library-audit'
+    original = json.loads((root/'original-workflow.json').read_text(encoding='utf-8'))
+    original_files = load_files(root/'original')
+    if original_files != original['files'] or files_hash(original_files) != result['versions']['original']['files_sha256']:
+        raise ValueError('原始快照或源文件已变化，必须重新审查。')
+    reviewed = result['versions']['reviewed']
+    if result['suite_sha256'] != suite_hash():
+        raise ValueError('独立套件已变化，必须重新审查。')
+    files = load_files(root/'reviewed')
+    if files_hash(files) != reviewed['files_sha256'] or not reviewed['regression']['passed'] or not reviewed['independent']['passed']:
+        raise ValueError('修订版尚未通过验证，不能发布为通过。')
+    spec, plan = reviewed_contract(original)
     state = WorkflowState(uuid4().hex[:16],original['task']+'\n\n质量补充：必填字段严格校验；存储异常保留原数据并报错。',
         'human_reviewed',status='approved',current_step='done',next_step='done',max_repairs=1,repair_count=1,
         specification=spec,confirmed_specification=copy.deepcopy(spec),confirmed_at=timestamp(),design=plan,files=files)

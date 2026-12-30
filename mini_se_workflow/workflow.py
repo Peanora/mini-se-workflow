@@ -4,52 +4,92 @@ import copy
 import os
 import time
 from typing import Callable
+from dataclasses import dataclass
 from uuid import uuid4
 
 from .agents import CodingAgent, DesignAgent, RequirementsAgent, PlanningOutputError
 from .llm import LLMResponseError
 from .contracts import ContractError, specification as validate_specification
-from .demo import DEMO_TASK, benchmark_cases
+from .demo import examples
+from .review import fingerprint, freeze_suite, register_review, repair_feedback
 from .models import WorkflowCancelled, WorkflowExecutionError, WorkflowState, timestamp
+from .pipeline import CodeReviewGate, ParallelGateExecutor, StageRegistry, ValidationGate
+from .reviewer import CodeReviewAgent
 from .runner import AcceptanceRunner
 from .store import RunStore
 
 
+@dataclass(frozen=True)
+class AgentTeam:
+    """Inject a replacement role or use different clients for individual roles."""
+    requirements: RequirementsAgent
+    design: DesignAgent
+    coding: CodingAgent
+    reviewer: CodeReviewAgent | None = None
+
+    @classmethod
+    def shared_client(cls, client, *, review_with_llm: bool = False):
+        return cls(
+            RequirementsAgent(client),
+            DesignAgent(client),
+            CodingAgent(client),
+            CodeReviewAgent(client if review_with_llm else None, use_llm=review_with_llm),
+        )
+
+
 class MiniSEWorkflow:
     def __init__(self, client, store: RunStore, *, mode: str = 'deepseek', max_repairs: int = 2,
-                 runner: AcceptanceRunner | None = None, max_stage_corrections: int = 2) -> None:
+                 runner: AcceptanceRunner | None = None, max_stage_corrections: int = 2,
+                 team: AgentTeam | None = None, registry: StageRegistry | None = None,
+                 enable_review: bool = False) -> None:
         if type(max_repairs) is not int or not 0 <= max_repairs <= 5:
             raise ValueError('最多返工次数必须在0到5之间。')
         if type(max_stage_corrections) is not int or not 0 <= max_stage_corrections <= 2:
             raise ValueError('前置阶段纠正次数必须在0到2之间。')
         self.max_stage_corrections = max_stage_corrections
-        self.requirements_agent = RequirementsAgent(client)
-        self.design_agent = DesignAgent(client)
-        self.coding_agent = CodingAgent(client)
+        agents = team or AgentTeam.shared_client(client)
+        self.requirements_agent = agents.requirements
+        self.design_agent = agents.design
+        self.coding_agent = agents.coding
+        self.review_agent = agents.reviewer or CodeReviewAgent()
         self.store, self.mode, self.max_repairs = store, mode, max_repairs
+        self.enable_review = bool(enable_review)
         self.runner = runner or AcceptanceRunner()
+        self.registry = registry or StageRegistry()
+
+    def register_gate(self, gate: ValidationGate) -> None:
+        """Register an additional parallel verification/review Agent node."""
+        self.registry.register_gate(gate)
 
     def validate_task(self, task: str, example_id: str | None = None) -> str:
         if not isinstance(task, str) or not task.strip() or len(task) > 6000:
             raise ValueError('需求必须是1到6000字符的文本。')
         task = task.strip()
-        if example_id not in (None, 'todo'):
-            raise ValueError('示例类型无效。')
-        if example_id == 'todo' and task != DEMO_TASK:
-            raise ValueError('固定示例验收仅适用于原始待办事项需求。')
-        if self.mode == 'demo' and task != DEMO_TASK:
-            raise ValueError('离线演示仅支持预置待办事项需求。')
+        presets = examples(self.mode)
+        if example_id is not None and (not isinstance(example_id, str) or presets.get(example_id) != task):
+            raise ValueError('示例与需求内容不匹配。')
+        if self.mode == 'demo' and task not in presets.values():
+            raise ValueError('离线演示仅支持预置需求。')
         return task
 
     def run(self, task: str, *, example_id: str | None = None, on_update: Callable[[dict], None] | None = None,
-            require_confirmation: bool = False, should_cancel: Callable[[], bool] | None = None) -> WorkflowState:
+            require_confirmation: bool = False, repair_policy: str = 'auto',
+            enable_review: bool | None = None, max_repairs: int | None = None,
+            should_cancel: Callable[[], bool] | None = None) -> WorkflowState:
         task = self.validate_task(task, example_id)
+        if repair_policy not in ('auto', 'manual'):
+            raise ValueError('返工方式无效。')
+        effective_repairs = self.max_repairs if max_repairs is None else max_repairs
+        if type(effective_repairs) is not int or not 0 <= effective_repairs <= 5:
+            raise ValueError('最多返工次数必须在0到5之间。')
+        effective_review = self.enable_review if enable_review is None else bool(enable_review)
         state = WorkflowState(uuid4().hex[:16], task, self.mode, example_id=example_id,
-                              max_repairs=self.max_repairs, review_required=require_confirmation,
+                              max_repairs=effective_repairs, review_required=require_confirmation,
+                              repair_policy=repair_policy, enable_review=effective_review,
                               max_stage_corrections=self.max_stage_corrections)
         return self._execute(state, on_update, should_cancel)
 
-    def prepare_resume(self, run_id: str, *, action: str = 'retry', specification: dict | None = None, answer: str = '') -> WorkflowState:
+    def prepare_resume(self, run_id: str, *, action: str = 'retry', specification: dict | None = None, answer: str = '', review: dict | None = None) -> WorkflowState:
         """Validate without mutating disk. Web calls this under its run lock."""
         raw = self.store.load(run_id)
         if 'next_step' not in raw:
@@ -76,6 +116,9 @@ class MiniSEWorkflow:
             state.task, state.example_id = task, None
             state.requirement_history.append({'time': timestamp(), 'action': 'clarified', 'answer': answer.strip()})
             state.next_step = 'requirements'
+        elif action == 'repair' and state.status == 'awaiting_repair':
+            register_review(state, review)
+            state.next_step = 'coding'
         elif action == 'retry' and state.status in {'failed', 'interrupted', 'cancelled'}:
             if state.next_step not in {'requirements', 'design', 'coding', 'validation'}:
                 raise ValueError('本次运行没有可恢复的检查点。')
@@ -85,9 +128,9 @@ class MiniSEWorkflow:
         state.owner_pid = os.getpid()
         return state
 
-    def resume(self, run_id: str, *, action: str = 'retry', specification: dict | None = None, answer: str = '',
+    def resume(self, run_id: str, *, action: str = 'retry', specification: dict | None = None, answer: str = '', review: dict | None = None,
                on_update: Callable[[dict], None] | None = None, should_cancel: Callable[[], bool] | None = None) -> WorkflowState:
-        state = self.prepare_resume(run_id, action=action, specification=specification, answer=answer)
+        state = self.prepare_resume(run_id, action=action, specification=specification, answer=answer, review=review)
         return self._execute(state, on_update, should_cancel)
 
     def _execute(self, state: WorkflowState, on_update, should_cancel) -> WorkflowState:
@@ -175,13 +218,7 @@ class MiniSEWorkflow:
             frozen_spec = copy.deepcopy(state.confirmed_specification)
             if not frozen_spec or frozen_spec.get('questions'):
                 raise ValueError('缺少已确认的需求，不能继续执行。')
-            cases = copy.deepcopy(frozen_spec['acceptance'])
-            if state.example_id == 'todo' or self.mode == 'demo':
-                fixed = benchmark_cases()
-                if self.mode != 'demo':
-                    for case in fixed:
-                        case['requirement_ids'] = []
-                cases.extend(fixed)
+            cases = freeze_suite(state)
 
             if state.next_step == 'design':
                 send('需求 Agent', '设计 Agent', 'specification', frozen_spec['summary'])
@@ -194,11 +231,33 @@ class MiniSEWorkflow:
             while state.next_step in {'coding', 'validation'}:
                 revision = len(state.iterations)
                 state.repair_count = revision
-                feedback = state.iterations[-1]['validation'] if state.iterations else None
                 if state.next_step == 'coding':
                     step = 'coding' if revision == 0 else 'repair'
+                    feedback = repair_feedback(state)
+                    if feedback and not any(m.get('attempt') == revision for m in state.messages):
+                        failed_ids = [c['id'] for c in feedback['cases']]
+                        review_issues = feedback.get('code_review_issues') or []
+                        review_note = (
+                            f"，代码审查发现 {len(review_issues)} 项问题"
+                            if review_issues else ""
+                        )
+                        state.messages.append({
+                            'sender': '验收与审查汇合' if review_issues else '验收执行器',
+                            'receiver': '编码 Agent',
+                            'artifact': 'validation',
+                            'attempt': revision,
+                            'case_ids': failed_ids,
+                            'related_files': feedback['related_files'],
+                            'summary': f"第 {revision} 版失败项 {', '.join(failed_ids) or '代码输出'}{review_note}，"
+                                       f"关联文件 {', '.join(feedback['related_files']) or '请检查输出格式及源代码'}。",
+                        })
                     try:
-                        artifact, elapsed = call(step, '编码 Agent', lambda: self.coding_agent.run(copy.deepcopy(frozen_spec), copy.deepcopy(state.design), files=copy.deepcopy(state.files) or None, feedback=copy.deepcopy(feedback)), '正在生成完整项目。' if revision == 0 else f'正在进行第 {revision} 次返工。')
+                        artifact, elapsed = call(
+                            step, '编码 Agent',
+                            lambda: self.coding_agent.run(
+                                copy.deepcopy(frozen_spec), copy.deepcopy(state.design),
+                                files=copy.deepcopy(state.files) or None, feedback=copy.deepcopy(feedback)),
+                            '正在生成完整项目。' if revision == 0 else f'正在进行第 {revision} 次返工。')
                         state.files = artifact['files']
                         state.pending_artifact = {'summary': artifact['summary'], 'files': copy.deepcopy(state.files)}
                         state.next_step = 'validation'
@@ -218,8 +277,40 @@ class MiniSEWorkflow:
                     def progress(result):
                         check_cancel()
                         event('validation', '验收执行器', 'running', f"{result['id']} {result['description']}：{'通过' if result['passed'] else '未通过'}。")
-                    report = self.runner.run(copy.deepcopy(pending['files']), copy.deepcopy(cases), progress, should_cancel=should_cancel)
+
+                    active_gates = list(self.registry.gates())
+                    if state.enable_review and not any(g.name == 'code_review' for g in active_gates):
+                        active_gates.insert(0, CodeReviewGate(self.review_agent))
+
+                    if active_gates:
+                        gate_names = '、'.join(g.label for g in active_gates)
+                        event('validation', 'Workflow', 'running', f"并行启动动态验收与独立节点：{gate_names}。")
+
+                    def on_gate(gate, gate_result):
+                        check_cancel()
+                        passed_gate = bool(gate_result.get('passed', False))
+                        issue_count = gate_result.get('total_issues')
+                        blocking_count = gate_result.get('blocking_count', 0)
+                        if issue_count is not None:
+                            detail = f"审查 {len(gate_result.get('files_checked', []))} 个文件：共 {issue_count} 项，高风险 {blocking_count} 项（{'通过' if passed_gate else '阻断'}）。"
+                        else:
+                            detail = '门禁通过。' if passed_gate else '门禁未通过。'
+                        send(gate.label, 'Workflow', gate.name, detail)
+                        event('validation', gate.label, 'completed' if passed_gate else 'rejected', detail, duration_ms=gate_result.get('duration_ms'))
+
+                    report = ParallelGateExecutor(self.runner, self.registry).run(
+                        copy.deepcopy(pending['files']),
+                        copy.deepcopy(cases),
+                        copy.deepcopy(frozen_spec),
+                        copy.deepcopy(state.design),
+                        extra_gates=active_gates,
+                        on_case=progress,
+                        on_gate=on_gate,
+                        should_cancel=should_cancel,
+                    )
                 check_cancel()
+                report['files_sha256'] = fingerprint(pending['files'])
+                report['suite_sha256'] = fingerprint(cases) if type(self.runner) is AcceptanceRunner else None
                 self.store.revision(state.run_id, revision, pending['files'], report)
                 state.iterations.append({'revision': revision, 'summary': pending['summary'], 'files': copy.deepcopy(pending['files']), 'validation': report})
                 state.pending_artifact = {}
@@ -229,12 +320,16 @@ class MiniSEWorkflow:
                     send('验收执行器', 'Workflow', 'validation', '全部验收用例通过。')
                     event('done', 'Workflow', 'completed', f"验收通过：{report['passed_count']}/{report['total']}。项目可以下载。", duration_ms=duration)
                     return state
-                send('验收执行器', '编码 Agent', 'validation', f"验收通过 {report['passed_count']}/{report['total']}，携带实际错误、输入与输出返回修改。")
                 if revision >= state.max_repairs:
                     state.status, state.next_step = 'failed_validation', 'done'
                     event('done', 'Workflow', 'rejected', '已达到返工上限，保留项目与未通过的验收项。', duration_ms=duration)
                     return state
                 state.next_step = 'coding'
+                if state.repair_policy == 'manual':
+                    state.status = 'awaiting_repair'
+                    send('验收执行器', '用户', 'validation', '请核对失败原因，选择重点返工项。')
+                    event('validation', '验收执行器', 'rejected', '等待返工意见，已保存本版结果。', duration_ms=duration)
+                    return state
                 event('validation', '验收执行器', 'rejected', report.get('error') or f"验收通过 {report['passed_count']}/{report['total']}。", duration_ms=duration)
             raise ValueError('无法识别下一执行阶段。')
         except WorkflowCancelled as exc:

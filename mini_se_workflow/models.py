@@ -36,6 +36,10 @@ class WorkflowState:
     owner_pid: int = 0
     independent_evaluation: dict[str, Any] = field(default_factory=dict)
     max_stage_corrections: int = 2
+    repair_policy: str = "auto"
+    enable_review: bool = False
+    reviews: list[dict[str, Any]] = field(default_factory=list)
+    suite: list[dict[str, Any]] = field(default_factory=list)
     planning: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:

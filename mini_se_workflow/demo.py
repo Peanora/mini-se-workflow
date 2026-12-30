@@ -18,6 +18,64 @@ DEMO_TASK = (
 )
 
 
+LIBRARY_ROOT = Path(__file__).resolve().parent.parent / "examples" / "library-audit"
+LIBRARY_TASK = (
+    "开发一个本地图书借阅工具，支持添加图书、登记读者、借书、还书和查询未还及逾期记录。"
+    "借期 14 天，到期当天不逾期。限制库存，拒绝重复借还。使用本地 JSON 保存数据。"
+    "书名、姓名和编号不能为空白，日期溢出必须报错，存储异常时须保留原数据。"
+)
+
+
+def examples(mode: str) -> dict[str, str]:
+    result = {"todo": DEMO_TASK}
+    if mode == "demo" and (LIBRARY_ROOT / "original-workflow.json").is_file():
+        result["library"] = LIBRARY_TASK
+    return result
+
+
+def library_response(agent: str, data: dict) -> dict:
+    from .library_audit import load_files, reviewed_contract
+    snapshot = json.loads((LIBRARY_ROOT / "original-workflow.json").read_text(encoding="utf-8"))
+    spec, design = reviewed_contract(snapshot)
+    if agent == "requirements":
+        # Keep the original 8 business checks. Quality checks come from a separate suite.
+        spec["acceptance"] = snapshot["specification"]["acceptance"]
+        spec["project_name"] = "图书借阅管理工具"
+        spec["summary"] = "图书借还与库存管理，补充必填字段、日期边界和文件保护要求。"
+        return spec
+    if agent == "design":
+        return design
+    if agent != "coding":
+        raise LLMError("不支持的演示角色。")
+    repaired = data.get("feedback") is not None
+    files = load_files(LIBRARY_ROOT / ("reviewed" if repaired else "original"))
+    if not repaired and files != snapshot["files"]:
+        raise LLMError("图书原版与快照不一致。")
+    return {"summary": "加载历史人工审查修订版，重新执行全套验收。" if repaired
+            else "加载历史模型初稿，复验原需求与补充质量要求。", "files": files}
+
+
+def library_checks() -> list[dict]:
+    checks = json.loads((Path(__file__).with_name("fixtures") / "library-checks.json").read_text(encoding="utf-8"))
+    selected = []
+    for item in checks:
+        key = item["id"]
+        if key.startswith("S"):
+            refs = ["R10"]
+        elif key in {"V1", "V2", "V3", "V4", "V5", "V6"}:
+            refs = ["R11"]
+            if key in {"V1", "V2"}:
+                refs.append("R1")
+            if key in {"V3", "V4"}:
+                refs.append("R2")
+        else:
+            continue
+        selected.append(dict(item, requirement_ids=refs, source="benchmark"))
+    if {c["id"] for c in selected} != {f"{p}{i}" for p in "VS" for i in range(1, 7)}:
+        raise ValueError("图书质量检查集不完整。")
+    return selected
+
+
 def step(request: dict, expected: dict) -> dict:
     return {"input": request, "expected": expected}
 
@@ -68,6 +126,9 @@ class DemoClient:
     def complete_json(self, *, agent_name: str, system_prompt: str, user_prompt: str) -> dict:
         del system_prompt
         data = json.loads(user_prompt)
+        if (data.get("user_requirement") == LIBRARY_TASK
+                or data.get("specification", {}).get("project_name") == "图书借阅管理工具"):
+            return library_response(agent_name, data)
         if agent_name == "requirements":
             if data["user_requirement"].strip() != DEMO_TASK:
                 raise LLMError("离线演示仅支持预置待办事项需求；自由需求请使用 DeepSeek 模式。")

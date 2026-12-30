@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
-from .demo import DEMO_TASK
+from .demo import DEMO_TASK, examples
 from .models import WorkflowExecutionError
 from .workflow import MiniSEWorkflow
 from .reporting import delivery_report, revision_diffs
@@ -34,15 +34,23 @@ class WebApp:
         with self._state_lock:
             return {"ok": True, "busy": self._run_lock.locked(), "state": self._state, "error": self._error, "mode": self.workflow.mode}
 
-    def start(self, task: object, example_id: object = None, *, require_confirmation: bool = True) -> None:
-        if not isinstance(task, str) or not task.strip() or len(task) > 6000:
-            raise ValueError("需求必须是1到6000字符的文本。")
-        if example_id not in (None, "todo"):
-            raise ValueError("示例类型无效。")
-        if example_id == "todo" and task.strip() != DEMO_TASK:
-            raise ValueError("修改示例需求后，应作为自定义需求运行。")
-        if self.workflow.mode == "demo" and task.strip() != DEMO_TASK:
-            raise ValueError("离线演示仅支持预置待办事项需求；自由需求请使用 DeepSeek 模式。")
+    def start(
+        self,
+        task: object,
+        example_id: object = None,
+        *,
+        require_confirmation: bool = True,
+        repair_policy: str = "auto",
+        enable_review: bool | None = None,
+        max_repairs: int | None = None,
+    ) -> None:
+        task = self.workflow.validate_task(task, example_id)
+        if repair_policy not in ("auto", "manual"):
+            raise ValueError("返工方式无效。")
+        if enable_review is not None and not isinstance(enable_review, bool):
+            raise ValueError("独立代码审查开关参数无效。")
+        if max_repairs is not None and (type(max_repairs) is not int or not 0 <= max_repairs <= 5):
+            raise ValueError("最多返工次数必须在0到5之间。")
         if not self._run_lock.acquire(blocking=False):
             raise BusyError("已有任务正在运行，请等待完成。")
         with self._state_lock:
@@ -52,8 +60,16 @@ class WebApp:
 
         def execute() -> None:
             try:
-                self.workflow.run(task, example_id=example_id, on_update=self.update,
-                                  require_confirmation=require_confirmation, should_cancel=self._cancel.is_set)
+                self.workflow.run(
+                    task,
+                    example_id=example_id,
+                    on_update=self.update,
+                    require_confirmation=require_confirmation,
+                    repair_policy=repair_policy,
+                    enable_review=enable_review,
+                    max_repairs=max_repairs,
+                    should_cancel=self._cancel.is_set,
+                )
             except WorkflowExecutionError as exc:
                 self.update(exc.state.to_dict())
                 with self._state_lock:
@@ -75,7 +91,7 @@ class WebApp:
             raise BusyError("已有任务正在运行，请等待完成。")
         try:
             prepared = self.workflow.prepare_resume(run_id, action=payload.get("action", "retry"),
-                specification=payload.get("specification"), answer=payload.get("answer", ""))
+                specification=payload.get("specification"), answer=payload.get("answer", ""), review=payload.get("review"))
             self._cancel.clear()
             with self._state_lock:
                 self._error = ""
@@ -87,6 +103,9 @@ class WebApp:
                     self.workflow._execute(prepared, self.update, self._cancel.is_set)
                 except WorkflowExecutionError as exc:
                     self.update(exc.state.to_dict())
+                    with self._state_lock:
+                        self._error = str(exc)
+                except Exception as exc:
                     with self._state_lock:
                         self._error = str(exc)
                 finally:
@@ -111,10 +130,13 @@ class LocalServer(ThreadingHTTPServer):
 def create_server(workflow: MiniSEWorkflow, port: int = 8002) -> LocalServer:
     workflow.store.recover_interrupted()
     app = WebApp(workflow)
-    index = (Path(__file__).with_name("static") / "index.html").read_bytes()
+    static = Path(__file__).with_name("static")
+    assets = {"/" + name: ((static / name).read_bytes(), content_type + "; charset=utf-8")
+              for name, content_type in [("studio.css", "text/css"), ("studio.js", "text/javascript")]}
+    index = (static / "index.html").read_bytes()
 
     class Handler(BaseHTTPRequestHandler):
-        server_version = "MiniSE/0.1"
+        server_version = "MiniSE/2.0"
 
         def valid_host(self) -> bool:
             host = self.headers.get("Host", "").lower()
@@ -128,7 +150,7 @@ def create_server(workflow: MiniSEWorkflow, port: int = 8002) -> LocalServer:
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
-            self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+            self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
             if filename:
                 self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
             self.end_headers()
@@ -148,8 +170,17 @@ def create_server(workflow: MiniSEWorkflow, port: int = 8002) -> LocalServer:
             try:
                 if path == "/":
                     self.send_body(200, index, "text/html; charset=utf-8")
+                elif path in assets:
+                    self.send_body(200, *assets[path])
                 elif path == "/api/health":
-                    self.send_json(200, {"ok": True, "mode": workflow.mode, "example_task": DEMO_TASK, "max_repairs": workflow.max_repairs})
+                    self.send_json(200, {
+                        "ok": True,
+                        "mode": workflow.mode,
+                        "example_task": DEMO_TASK,
+                        "max_repairs": workflow.max_repairs,
+                        "enable_review": workflow.enable_review,
+                        "examples": examples(workflow.mode),
+                    })
                 elif path == "/api/status":
                     self.send_json(200, app.status())
                 elif path == "/api/runs":
@@ -183,6 +214,14 @@ def create_server(workflow: MiniSEWorkflow, port: int = 8002) -> LocalServer:
                 return
             origin = self.headers.get("Origin")
             if origin and origin != f"http://{self.headers['Host']}":
+                # Drain a bounded request before closing to avoid a Windows TCP reset.
+                size = self.headers.get("Content-Length", "")
+                if size.isascii() and size.isdecimal() and len(size) <= 6 and int(size) <= 500000:
+                    self.connection.settimeout(2)
+                    try:
+                        self.rfile.read(int(size))
+                    except OSError:
+                        pass
                 self.send_json(403, {"ok": False, "error": "请求来源无效。"})
                 return
             path = urlparse(self.path).path
@@ -200,7 +239,13 @@ def create_server(workflow: MiniSEWorkflow, port: int = 8002) -> LocalServer:
                 if not isinstance(payload, dict):
                     raise ValueError("请求必须是 JSON 对象。")
                 if path == "/api/run":
-                    app.start(payload.get("task"), payload.get("example_id"))
+                    app.start(
+                        payload.get("task"),
+                        payload.get("example_id"),
+                        repair_policy=payload.get("repair_policy", "auto"),
+                        enable_review=payload.get("enable_review"),
+                        max_repairs=payload.get("max_repairs"),
+                    )
                 elif payload.get("action") == "cancel":
                     app.cancel(path.removeprefix("/api/actions/"))
                 else:

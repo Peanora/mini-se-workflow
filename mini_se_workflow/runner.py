@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import os
@@ -181,9 +182,12 @@ def execute_request(root: Path, request: dict, timeout: float, should_cancel=Non
 
 
 class AcceptanceRunner:
-    def __init__(self, step_timeout: float = 5, round_timeout: float = 60) -> None:
+    def __init__(self, step_timeout: float = 5, round_timeout: float = 60, *, workers: int = 3) -> None:
         if not 0.1 <= step_timeout <= 30 or not 1 <= round_timeout <= 180:
             raise ValueError("执行超时参数超出范围。")
+        if type(workers) is not int or not 1 <= workers <= 4:
+            raise ValueError("并行验收数必须为 1 到 4。")
+        self.workers = workers
         self.step_timeout = step_timeout
         self.round_timeout = round_timeout
 
@@ -198,7 +202,8 @@ class AcceptanceRunner:
             report["error"] = "源代码检查未通过，尚未执行程序。"
             return report
         deadline = time.monotonic() + self.round_timeout
-        for case in cases:
+
+        def run_case(case):
             if should_cancel and should_cancel():
                 raise WorkflowCancelled("用户取消了验收。")
             result = {"id": case["id"], "source": case.get("source", "requirements"), "description": case["description"], "requirement_ids": case.get("requirement_ids", []), "passed": True, "steps": []}
@@ -232,9 +237,23 @@ class AcceptanceRunner:
                     if difference:
                         result["passed"] = False
                         break
-            report["cases"].append(result)
-            report["passed_count"] += int(result["passed"])
-            if on_case:
-                on_case(result)
+            return result
+
+        # Workers own disjoint directories. Only the coordinator mutates workflow state.
+        report["workers"] = min(self.workers, len(cases))
+        ordered = [None] * len(cases)
+        with ThreadPoolExecutor(max_workers=self.workers) as pool:
+            pending = {pool.submit(run_case, case): i for i, case in enumerate(cases)}
+            try:
+                for future in as_completed(pending):
+                    result = future.result()
+                    ordered[pending[future]] = result
+                    if on_case:
+                        on_case(result)
+            finally:
+                for future in pending:
+                    future.cancel()
+        report["cases"] = ordered
+        report["passed_count"] = sum(int(item["passed"]) for item in ordered)
         report["passed"] = report["passed_count"] == report["total"] and report["total"] > 0
         return report
